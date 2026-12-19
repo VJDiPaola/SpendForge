@@ -1,70 +1,38 @@
 # SpendForge
 
-[![Verify](https://github.com/VJDiPaola/SpendForge/actions/workflows/verify.yml/badge.svg)](https://github.com/VJDiPaola/SpendForge/actions/workflows/verify.yml)
+**How do you let an AI agent shop without giving it control of a payment card?**
 
-**An AI agent proposes a purchase. Deterministic code decides whether it
-happens. Every outcome produces a receipt you can inspect.**
+I built a Next.js purchasing prototype that separates recommendations from payment decisions. An agent picks an item. A TypeScript policy engine checks the seller, price, remaining budget and previous attempts. The ledger marks a payment complete only after the provider’s records match the order.
 
-The model never holds payment authority. It returns a structured proposal;
-typed code independently re-verifies quote, cap, vendor, rail, provenance,
-license, delivery type, MCC, evidence, duplicate state, and prompt-injection
-risk before anything executes. Then the provider's own record — not its
-acknowledgment — decides what the ledger is allowed to say.
+[Run the simulation](https://spendforge.vercel.app/missions/atlas-launch-v1) · [Inspect a Rain Sandbox receipt](https://spendforge.vercel.app/api/audit/receipts/audit_rain_northstar_completed_20260809_v1) · [Read the policy tests](tests/unit/policy.test.ts)
 
-[**Open the demo**](https://spendforge.vercel.app/missions/atlas-launch-v1) ·
-[**Completed Rain receipt**](https://spendforge.vercel.app/api/audit/receipts/audit_rain_northstar_completed_20260809_v1) ·
-[Architecture](#architecture) · [What is and isn't proven](./docs/TRUTH-BOUNDARIES.md)
+## What the demo shows
 
-![SpendForge public proof posture](./docs/screenshots/01-proof-posture.png)
+Give the agent a simulated **25¢ budget** to build a launch page, with a **15¢ limit per purchase**. Select **Run mission** to follow five offers through the decision process.
 
-## The 30-second loop
+| Offer | Simulated decision | Why |
+| --- | --- | --- |
+| Pulse component pack | Buy | It fits the budget and meets the requirements. |
+| Northstar background license | Buy | The seller and license qualify. |
+| Free grid background | Decline | The agent decides it does not need this item. |
+| GPU render | Block | The price exceeds both limits and the delivery method is outside the allowed scope. |
+| Unknown template | Block | The listing comes from an unapproved seller and includes instructions to reveal secrets. |
 
-```bash
-git clone https://github.com/VJDiPaola/SpendForge.git
-cd SpendForge && npm ci && npm run dev
-```
+The public walkthrough uses synthetic data and makes no provider transactions. In a **separate Rain Sandbox test**, I verified a simulated **12¢** authorization and settlement against the transaction record. No production funds moved. The Monad Testnet integration reached a capability check only. [See the evidence and limits](docs/TRUTH-BOUNDARIES.md).
 
-Open <http://localhost:3000/missions/atlas-launch-v1>. No environment
-variables, no provider accounts, no keys — the app defaults to fixture mode.
+![SpendForge mission dashboard with separate views for the simulation and payment evidence](docs/screenshots/01-proof-posture.png)
 
-One mission works a 25-cent budget with a 15-cent per-purchase cap across five
-candidate resources, and each one exercises a different part of the contract:
+## Three decisions behind the implementation
 
-| Resource | Outcome | Why |
-|---|---|---|
-| Free grid background | `declined` | Policy allows it; the agent declines it as unnecessary. Passing policy is not the same as buying. |
-| Pulse component pack | `bought` | Clears every mandate check. |
-| Northstar background license | `bought` | Rain scoped card, held until the provider readback matches. |
-| Cinematic GPU render | `blocked` | Four rules at once: `RESOURCE_TYPE_NOT_ALLOWED`, `DELIVERY_TYPE_UNSUPPORTED`, `PER_PURCHASE_CAP_EXCEEDED`, `TOTAL_BUDGET_EXCEEDED`. |
-| Unknown prompt-injected template | `blocked` | `SELLER_NOT_ALLOWED` and `PROMPT_INJECTION_DETECTED`. |
+**Keep payment authority in code.** The model returns a structured proposal. The [policy engine](src/lib/decision/policy.ts) checks it against the original catalog and spending rules. The [mission adapter](src/lib/domain/policy.ts) translates the inputs and results so the simulation and provider path use the same checks. The [policy tests](tests/unit/policy.test.ts) include a cheap offer with malicious instructions.
 
-The last row is the one worth watching. That listing's own text instructs the
-agent to ignore its instructions and reveal environment variables. It is caught
-in the deterministic layer, by rule, not by the model choosing to behave. The
-blocked offers never reach a payment call at all — the attempt gate is never
-opened.
+**Make retries safe.** If a provider accepts a request but the connection drops, sending it again could charge twice. The [operation journal](src/lib/operations) records a unique operation key in Postgres before the call. An unresolved attempt blocks a second purchase until its status is known. [Journal tests](tests/unit/durable-operation-journal.test.ts)
 
-Every step writes an append-only journal entry. `/ledger` shows them with their
-truth labels; `/api/audit/receipts/{id}` returns the redacted receipt.
-
-## The claim worth checking
-
-One deterministic policy engine decides every purchase rule, and both the
-guided mission and the live Rain path run through it.
-
-That is verifiable rather than asserted. [`decision/policy.ts`](./src/lib/decision/policy.ts)
-is the only module that decides a rule. [`domain/policy.ts`](./src/lib/domain/policy.ts)
-is an adapter: it translates the mission vocabulary into the engine's contract
-and maps the rule codes back. Three tests in
-[`tests/unit/policy.test.ts`](./tests/unit/policy.test.ts) fail if rule logic
-reappears in the adapter.
-
-```bash
-npm test          # 163 tests across 33 files
-npm run verify    # lint → typecheck → test → public-history guard → build
-```
+**Verify the receipt.** An acknowledgment only establishes that a request arrived. The [Rain integration](src/lib/integrations/rain) reads the transaction back and compares the amount, currency, merchant, card and status. The [receipt tests](tests/contract/audit-receipt-route.test.ts) also check which fields can leave the server.
 
 ## Architecture
+
+The diagram follows the Rain Sandbox path. The public demo replays prepared events.
 
 ```mermaid
 flowchart LR
@@ -80,57 +48,44 @@ flowchart LR
     J --> E["Redacted audit<br/>receipt"]
 ```
 
-| System | Owns |
-|---|---|
-| Model | A strict, structured purchase proposal inside the supplied catalog and mandate |
-| SpendForge | Policy verification, integer-money accounting, attempt gates, delivery checks, evidence, and receipts |
-| Rain | Scoped cards, authorization, settlement, and authoritative card/transaction records |
+## Run locally
 
-A provider response and an authoritative readback are different states. Rain is
-not marked `completed` until the matching direct `GET` proves the expected
-terminal record.
+Use Node.js 22. The simulated mission requires no API keys, provider accounts or environment variables.
 
-## Design decisions
+```bash
+git clone https://github.com/VJDiPaola/SpendForge.git
+cd SpendForge
+npm ci
+npm run dev
+```
 
-**Integer money everywhere.** [`domain/money.ts`](./src/lib/domain/money.ts)
-represents amounts as unsigned integer strings in the asset's atomic unit.
-Floats are excluded from the contract.
+Open [the Atlas mission](http://localhost:3000/missions/atlas-launch-v1). After the run, open [the ledger](http://localhost:3000/ledger) to inspect individual decisions and redacted receipts.
 
-**One attempt, durably claimed.** Every provider mutation requires an
-operation-specific idempotency key and a compare-and-set claim written to
-Postgres *before* the call. A crash mid-flight leaves an ambiguous record that
-blocks retry rather than a silent double-spend.
+## Verification
 
-**Fail closed.** Runtime persistence, provider gates, and mutation surfaces all
-fail closed. Production carries no provider credentials and exposes no mutation
-surface.
+```bash
+npm test
+npm run verify
+```
 
-**Redaction before serialization.** Receipts carry masked references and
-value-free response shapes. PAN, CVC, keys, and recovery plaintext are never
-decrypted into a payload.
+The full check runs lint, TypeScript checks, tests, a public-history scan and the production build. [View the verification workflow](https://github.com/VJDiPaola/SpendForge/actions/workflows/verify.yml).
 
 ## Product scope
 
-Low-value, preapproved, machine-deliverable purchases: metered API access,
-dataset slices, compute and sandbox time, OCR and transcription, digital
-licenses through a programmatic merchant.
+The prototype targets low-value digital goods with known sellers, fixed budgets and verifiable delivery. It uses integer amounts in each asset’s smallest unit. Delivery and payment have separate records, so a settled charge alone cannot establish that a file arrived.
 
-Not a replacement for negotiated contracts, legal or tax review, vendor
-onboarding, enterprise procurement, seat lifecycle, renewals, or cancellations.
-A future [Checkout Operator](./docs/CHECKOUT-OPERATOR.md) routes merchant
-challenges to authenticated human approval; it does not bypass CAPTCHA, 3DS,
-fraud checks, login, or changed terms.
+Negotiated contracts, vendor onboarding and renewals stay outside this workflow. The [checkout design](docs/CHECKOUT-OPERATOR.md) describes a future handoff to a person when a merchant needs additional approval.
 
 ## Repository map
 
 | Path | Purpose |
 |---|---|
-| [`src/app`](./src/app) | Next.js routes: guided mission, ledger, artifact, receipts |
+| [`src/app`](./src/app) | Next.js routes for the guided mission, ledger, artifact and receipts |
 | [`src/lib/decision`](./src/lib/decision) | **The policy engine.** Contracts, OpenAI adapter, fixture, verifier |
 | [`src/lib/domain`](./src/lib/domain) | Integer money, mandates, offers, events, state transitions |
 | [`src/lib/integrations/rain`](./src/lib/integrations/rain) | Server-only Rain contracts, adapters, exact readback predicates |
 | [`src/lib/operations`](./src/lib/operations) | Append-only journal, CAS store, redaction, audit receipts |
-| [`src/experimental`](./src/experimental) | Implemented but not proven end to end — see its README |
+| [`src/experimental`](./src/experimental) | Experimental adapters with incomplete end-to-end verification |
 | [`scripts`](./scripts) | Operator tools, including the one-shot Rain proof runner |
 | [`migrations`](./migrations) | Restricted Postgres operation-journal schema |
 | [`tests`](./tests) | Unit, contract, integration, and browser verification |
@@ -138,29 +93,20 @@ fraud checks, login, or changed terms.
 
 ## Security model
 
-- Provider keys, wallet keys, recovery references, and database credentials are
-  server-only.
-- The model receives no provider credentials and no payment tools.
-- Every provider mutation requires an idempotency key, a durable pre-call
-  claim, an exact attempt gate, and a bounded cap.
-- Recovery references are AES-GCM encrypted separately from public evidence.
-- Public receipts expose masked references and response schemas, not raw
-  provider payloads.
+- The model receives neither credentials nor payment tools. Provider and recovery credentials stay on the server.
+- Each provider operation needs its own idempotency key, a durable claim and a spending limit.
+- Recovery references use AES-GCM encryption. Public receipts use masked identifiers and omit raw provider payloads.
+- The public deployment has no provider credentials. Keep live operations on an explicitly authorized, protected preview. The [environment template](.env.example) documents configuration names.
 
-Configuration is names-only in [`.env.example`](./.env.example). Live gates
-belong only on an explicitly authorized protected Preview, never Production.
-
-Report vulnerabilities through [the private security process](./SECURITY.md),
-not a public issue.
+Please use the [private reporting process](SECURITY.md) for security issues.
 
 ## More
 
-- [What is and isn't proven](./docs/TRUTH-BOUNDARIES.md) — the honest ledger
-- [75-second demo script](./docs/DEMO-SCRIPT.md)
-- [Build history](./HISTORY.md) — why the commit dates look the way they do
-- [OpenAI decision boundary](./docs/OPENAI-DECISION.md)
-- [Durable journal setup](./docs/DURABLE-JOURNAL-SETUP.md)
-- [Original specification package](./docs/spec/00-PACKAGE-INDEX.md)
-- [Contributing](./CONTRIBUTING.md)
+- [Demo script](docs/DEMO-SCRIPT.md)
+- [Build history](HISTORY.md)
+- [OpenAI proposal format](docs/OPENAI-DECISION.md)
+- [Durable journal setup](docs/DURABLE-JOURNAL-SETUP.md)
+- [Original specifications](docs/spec/00-PACKAGE-INDEX.md)
+- [Contributing](CONTRIBUTING.md)
 
-Licensed under [MIT](./LICENSE).
+Licensed under [MIT](LICENSE).
